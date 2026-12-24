@@ -876,14 +876,41 @@ if "audit_data" in st.session_state:
             st.info("시각화할 노드가 없습니다.")
 
     with tab4:
-        df_nodes = pd.DataFrame(nodes)
-        if not df_nodes.empty:
-            def _status(nid: str) -> str:
-                if nid in isolated_ids:
-                    return "Isolated"
-                if nid in attacked_only_ids:
-                    return "AttackedOnly"
-                return "Connected"
+        st.caption(f"추출 요약: 노드 {len(nodes)}개 · 엣지 {len(edges)}개")
+        try:
+            if nodes:
+                df_nodes = pd.DataFrame(nodes)
+
+                def _status(nid: str) -> str:
+                    if nid in isolated_ids:
+                        return "Isolated"
+                    if nid in attacked_only_ids:
+                        return "AttackedOnly"
+                    return "Connected"
+
+                df_nodes["status"] = df_nodes["id"].apply(_status)
+                df_nodes["in_support"] = df_nodes["id"].map(
+                    lambda x: int(edge_counts.get(x, {}).get("in_support", 0))
+                )
+                df_nodes["in_attack"] = df_nodes["id"].map(
+                    lambda x: int(edge_counts.get(x, {}).get("in_attack", 0))
+                )
+                df_nodes["out_links"] = df_nodes["id"].map(
+                    lambda x: int(edge_counts.get(x, {}).get("out_links", 0))
+                )
+                st.markdown("**노드 표**")
+                st.dataframe(df_nodes, use_container_width=True, hide_index=True)
+            else:
+                st.info("추출된 노드가 없습니다.")
+
+            st.markdown("**엣지 표**")
+            if edges:
+                df_edges = pd.DataFrame(edges)
+                st.dataframe(df_edges, use_container_width=True, hide_index=True)
+            else:
+                st.info("추출된 엣지가 없습니다.")
+        except Exception as exc:
+            st.error(f"노드/엣지 표 렌더링 오류: {exc}") 
 
             df_nodes["in_support"] = df_nodes["id"].map(lambda x: edge_counts.get(x, {}).get("in_support", 0))
             df_nodes["in_attack"] = df_nodes["id"].map(lambda x: edge_counts.get(x, {}).get("in_attack", 0))
