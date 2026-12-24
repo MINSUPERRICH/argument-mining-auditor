@@ -2,4 +2,5 @@ streamlit
 networkx
 pyvis
 pandas
+google-genai
 pinecone
