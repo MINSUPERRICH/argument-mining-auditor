@@ -75,7 +75,34 @@ def get_pinecone_index():
 
 
 # ------------------------------------------------------------------
-# 2. Argument Mining Extraction (Gemini Structured JSON)
+# 2. Text Preparation (Footnote / Bibliography Separation)
+# ------------------------------------------------------------------
+FOOTNOTE_LINE_RE = re.compile(r"^\s*(?:\[\^\d+\]|\[\d+\]|References\b|Bibliography\b)", re.IGNORECASE)
+
+
+def separate_footnotes(text: str) -> tuple[str, str]:
+    lines = text.splitlines()
+    body_lines: list[str] = []
+    footnote_lines: list[str] = []
+    in_footnotes = False
+
+    for line in lines:
+        if FOOTNOTE_LINE_RE.match(line):
+            in_footnotes = True
+        if in_footnotes:
+            footnote_lines.append(line)
+        else:
+            body_lines.append(line)
+
+    body = "\n".join(body_lines).strip()
+    footnotes = "\n".join(footnote_lines).strip()
+    if not body:
+        return text.strip(), ""
+    return body, footnotes
+
+
+# ------------------------------------------------------------------
+# 3. Argument Mining Extraction (Gemini Structured JSON)
 # ------------------------------------------------------------------
 ARGUMENT_SCHEMA = types.Schema(
     type=types.Type.OBJECT,
@@ -152,7 +179,7 @@ def run_argument_mining(text: str, model_name: str) -> tuple[list[dict[str, str]
 
 
 # ------------------------------------------------------------------
-# 3. Graph Analysis & Isolated Claim Detection
+# 4. Graph Analysis & Isolated Claim Detection
 # ------------------------------------------------------------------
 def analyze_argument_graph(
     nodes: list[dict[str, str]],
@@ -214,7 +241,7 @@ def analyze_argument_graph(
 
 
 # ------------------------------------------------------------------
-# 4. Pinecone Legal Evidence Retrieval & Reinforcement Draft
+# 5. Pinecone Legal Evidence Retrieval & Reinforcement Draft
 # ------------------------------------------------------------------
 def embed_query_gemini(text: str, embed_model: str) -> list[float]:
     client = get_gemini_client()
@@ -299,7 +326,7 @@ def draft_reinforcement_paragraph(
 
 
 # ------------------------------------------------------------------
-# 5. BriefCatch-Style Drafting & Argument Polish (Audit Queue Only)
+# 6. BriefCatch-Style Drafting & Argument Polish (Audit Queue Only)
 # ------------------------------------------------------------------
 POLISH_SCHEMA = types.Schema(
     type=types.Type.OBJECT,
@@ -336,42 +363,73 @@ def split_paragraphs(text: str) -> list[str]:
     return parts if parts else ([text.strip()] if text.strip() else [])
 
 
+def _extract_json_fallback(raw: str) -> dict[str, Any]:
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
+    return json.loads(cleaned)
+
+
 def run_draft_polish(
     text: str,
     model_name: str,
     scope: str = "전체 문서",
     paragraph_idx: int = 0,
+    max_chars: int = 9000,
 ) -> dict[str, Any]:
     client = get_gemini_client()
     paragraphs = split_paragraphs(text)
+    truncated = False
 
     if scope == "특정 문단" and 0 <= paragraph_idx < len(paragraphs):
-        target_block = f"대상 문단 (index={paragraph_idx}):\n{paragraphs[paragraph_idx]}"
+        target_text = paragraphs[paragraph_idx][:max_chars]
+        target_block = f"대상 문단 (index={paragraph_idx}):\n{target_text}"
     else:
         indexed = "\n\n".join(f"[문단 {i}] {p}" for i, p in enumerate(paragraphs))
+        if len(indexed) > max_chars:
+            indexed = indexed[:max_chars]
+            truncated = True
         target_block = f"전체 문서:\n{indexed}"
 
     prompt = f"""
 당신은 법률 에세이 및 반박 서면 검토관입니다(BriefCatch 스타일).
-점수를 매기지 말고, 다음 텍스트에서 논증·문체상 점검이 필요한 교정 포인트만 JSON으로 반환하세요.
+점수를 매기지 말고, 다음 텍스트에서 논증·문체상 점검이 필요한 교정 포인트를 최소 1개 이상 찾아 JSON으로 반환하세요.
 - original_span은 원문에 실제로 존재하는 정확한 문자열을 우선으로 지정하세요.
 - suggested_span은 과장을 줄이고 논증·재반박 설득력을 높인 대체 문구입니다.
 
 {target_block}
 """
-    res = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=POLISH_SCHEMA,
-            temperature=0.2,
-        ),
-    )
-    raw = (res.text or "").strip()
-    if not raw:
-        return {"issues": []}
-    return json.loads(raw)
+    raw = ""
+    parse_error = ""
+    try:
+        res = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=POLISH_SCHEMA,
+                temperature=0.2,
+            ),
+        )
+        raw = (res.text or "").strip()
+        parsed = json.loads(raw) if raw else {"issues": []}
+    except Exception as exc:
+        parse_error = str(exc)
+        try:
+            parsed = _extract_json_fallback(raw) if raw else {"issues": []}
+            parse_error = ""
+        except Exception as fallback_exc:
+            parsed = {"issues": []}
+            parse_error = f"{parse_error} / {fallback_exc}"
+
+    issues = parsed.get("issues") if isinstance(parsed, dict) else []
+    if not isinstance(issues, list):
+        issues = []
+
+    return {
+        "issues": issues,
+        "truncated": truncated,
+        "raw_preview": raw[:400],
+        "error": parse_error,
+    }
 
 
 def apply_issue_to_text(text: str, original_span: str, suggested_span: str) -> tuple[str, bool]:
@@ -381,16 +439,41 @@ def apply_issue_to_text(text: str, original_span: str, suggested_span: str) -> t
 
 
 # ------------------------------------------------------------------
-# 6. Interactive PyVis Network Renderer
+# 7. Interactive PyVis Network Renderer (with 1-Hop Filter)
 # ------------------------------------------------------------------
+def filter_1hop_subgraph(
+    nodes: list[dict[str, str]],
+    edges: list[dict[str, str]],
+    center_id: str | None,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    if not center_id or center_id == "전체 보기":
+        return nodes, edges
+
+    neighbor_ids = {center_id}
+    filtered_edges: list[dict[str, str]] = []
+    for edge in edges:
+        src = edge.get("source")
+        tgt = edge.get("target")
+        if src == center_id or tgt == center_id:
+            filtered_edges.append(edge)
+            if src:
+                neighbor_ids.add(src)
+            if tgt:
+                neighbor_ids.add(tgt)
+
+    filtered_nodes = [n for n in nodes if n.get("id") in neighbor_ids]
+    return filtered_nodes, filtered_edges
+
+
 def render_pyvis_graph(
     nodes: list[dict[str, str]],
     edges: list[dict[str, str]],
     isolated_ids: set[str],
     attacked_only_ids: set[str],
+    center_id: str | None = None,
 ) -> str:
     net = Network(
-        height="520px",
+        height="540px",
         width="100%",
         directed=True,
         bgcolor="#ffffff",
@@ -411,14 +494,22 @@ def render_pyvis_graph(
         else:
             color, shape, label = "#10b981", "ellipse", f"{nid} (Premise)"
 
-        net.add_node(nid, label=label, title=text, color=color, shape=shape)
+        border_width = 4 if center_id and nid == center_id else 1
+        net.add_node(
+            nid,
+            label=label,
+            title=text,
+            color=color,
+            shape=shape,
+            borderWidth=border_width,
+        )
 
     for edge in edges:
         rel = edge.get("relation", "Support")
         edge_color = "#059669" if rel == "Support" else "#dc2626"
         net.add_edge(edge["source"], edge["target"], label=rel, color=edge_color, arrows="to")
 
-    net.repulsion(node_distance=170, spring_length=190)
+    net.repulsion(node_distance=210, spring_length=220)
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=".html") as tmp:
         net.save_graph(tmp.name)
@@ -471,7 +562,7 @@ def execute_audit(text: str, model_name: str, keep_baseline: bool = False) -> No
 
 
 # ------------------------------------------------------------------
-# 7. Sidebar Configuration
+# 8. Sidebar Configuration
 # ------------------------------------------------------------------
 with st.sidebar:
     st.header("모델 및 DB 설정")
@@ -492,6 +583,8 @@ with st.sidebar:
     st.divider()
     title_key = st.text_input("메타데이터 제목 키", value="title")
     body_key = st.text_input("메타데이터 본문 키", value="text")
+    exclude_footnotes = st.checkbox("분석 시 각주/참고문헌 분리", value=True)
+    polish_max_chars = st.slider("교정 검토 최대 글자 수", min_value=2000, max_value=20000, value=9000, step=1000)
 
     st.divider()
     if st.button("로그아웃", use_container_width=True):
@@ -500,7 +593,7 @@ with st.sidebar:
 
 
 # ------------------------------------------------------------------
-# 8. Main UI
+# 9. Main UI
 # ------------------------------------------------------------------
 st.title("논증 구조 진단기 (Argument Mining Auditor)")
 st.caption("점수 대신 고립된 주장 탐지, Pinecone 법률 근거 보강, BriefCatch 스타일 문단별 교정 큐(Accept/Ignore)를 제공합니다.")
@@ -528,9 +621,12 @@ if st.button("논증 구조 분석 실행", type="primary"):
     if not essay_text or not essay_text.strip():
         st.warning("분석할 텍스트를 먼저 입력하세요.")
     else:
+        body_text, footnotes_text = separate_footnotes(essay_text) if exclude_footnotes else (essay_text.strip(), "")
+        if exclude_footnotes and footnotes_text:
+            st.caption(f"각주/참고문헌 {len(footnotes_text):,}자를 본문 논증 추출에서 분리했습니다.")
         try:
             with st.spinner("Gemini로 논증 구조를 분석하는 중..."):
-                execute_audit(essay_text, llm_model.strip(), keep_baseline=False)
+                execute_audit(body_text, llm_model.strip(), keep_baseline=False)
         except Exception as exc:
             st.error(f"분석 중 오류가 발생했습니다: {exc}")
 
@@ -548,7 +644,8 @@ if "audit_data" in st.session_state:
     baseline = data.get("baseline")
 
     support_count = sum(1 for e in edges if e.get("relation") == "Support")
-    polish_issues = (data.get("polish") or {}).get("issues", [])
+    polish_payload = data.get("polish") or {}
+    polish_issues = polish_payload.get("issues", [])
     decisions = data.get("issue_decisions", {})
     pending_issues = sum(
         1 for i in polish_issues if decisions.get(i.get("id", ""), "pending") == "pending"
@@ -567,7 +664,7 @@ if "audit_data" in st.session_state:
     m2.metric("Support 연결", support_count, delta=sup_delta, delta_color="normal")
     m3.metric("고립 주장", len(isolated), delta=iso_delta, delta_color="inverse")
     m4.metric("반박만 있는 주장", len(attacked_only), delta=atk_delta, delta_color="inverse")
-    m5.metric("대기 중 교정 포인트", pending_issues if polish_issues else "미실행")
+    m5.metric("대기 중 교정 포인트", pending_issues if polish_payload else "미실행")
 
     tab1, tab2, tab3, tab4, tab5 = st.tabs([
         "🚨 고립된 주장 & 법률 검색",
@@ -664,12 +761,23 @@ if "audit_data" in st.session_state:
                         model_name=llm_model.strip(),
                         scope=scope,
                         paragraph_idx=selected_p_idx,
+                        max_chars=polish_max_chars,
                     )
                 data["polish"] = polish_res
                 data["issue_decisions"] = {}
                 st.rerun()
             except Exception as exc:
                 st.error(f"교정 분석 실패: {exc}")
+
+        if polish_payload.get("error"):
+            st.warning(f"구조화 응답 파싱 경고: {polish_payload['error']}")
+        if polish_payload.get("truncated"):
+            st.caption(f"긴 원문이라 앞 {polish_max_chars:,}자 기준으로 교정 포인트를 추출했습니다. 특정 문단 선택을 권장합니다.")
+        if polish_payload and not polish_issues:
+            st.info("교정 포인트가 0건으로 반환되었습니다. '특정 문단'을 선택하거나 사이드바의 교정 최대 글자 수를 조정해 다시 실행해 보세요.")
+            if polish_payload.get("raw_preview"):
+                with st.expander("모델 원시 응답 미리보기"):
+                    st.code(polish_payload["raw_preview"])
 
         sev_filter = st.multiselect(
             "심각도 필터",
@@ -746,8 +854,24 @@ if "audit_data" in st.session_state:
 
     with tab3:
         if nodes:
-            html_graph = render_pyvis_graph(nodes, edges, isolated_ids, attacked_only_ids)
-            components.html(html_graph, height=540, scrolling=True)
+            node_options = ["전체 보기"] + [
+                f"{n['id']} ({n.get('type', 'Node')}, in_sup={edge_counts.get(n['id'], {}).get('in_support', 0)}, in_atk={edge_counts.get(n['id'], {}).get('in_attack', 0)})"
+                for n in nodes
+            ]
+            selected_node_label = st.selectbox("1-hop 중심 노드 필터", options=node_options)
+            center_id = "전체 보기" if selected_node_label == "전체 보기" else selected_node_label.split(" ", 1)[0]
+
+            view_nodes, view_edges = filter_1hop_subgraph(nodes, edges, center_id)
+            st.caption(f"표시 중: 노드 {len(view_nodes)}개 · 엣지 {len(view_edges)}개")
+
+            html_graph = render_pyvis_graph(
+                view_nodes,
+                view_edges,
+                isolated_ids,
+                attacked_only_ids,
+                center_id=None if center_id == "전체 보기" else center_id,
+            )
+            components.html(html_graph, height=560, scrolling=True)
         else:
             st.info("시각화할 노드가 없습니다.")
 
@@ -763,48 +887,4 @@ if "audit_data" in st.session_state:
 
             df_nodes["status"] = df_nodes["id"].apply(_status)
             df_nodes["in_support"] = df_nodes["id"].map(lambda x: edge_counts.get(x, {}).get("in_support", 0))
-            df_nodes["in_attack"] = df_nodes["id"].map(lambda x: edge_counts.get(x, {}).get("in_attack", 0))
-            df_nodes["out_links"] = df_nodes["id"].map(lambda x: edge_counts.get(x, {}).get("out_links", 0))
-            st.dataframe(df_nodes, use_container_width=True)
-        else:
-            st.info("추출된 노드가 없습니다.")
-
-        df_edges = pd.DataFrame(edges)
-        if not df_edges.empty:
-            st.dataframe(df_edges, use_container_width=True)
-        else:
-            st.info("추출된 엣지가 없습니다.")
-
-    with tab5:
-        export_payload = {
-            "essay_text": data["essay_text"],
-            "polished_text": data.get("polished_text", data["essay_text"]),
-            "audit_counts": {
-                "claims": sum(1 for n in nodes if n.get("type") == "Claim"),
-                "support_edges": support_count,
-                "isolated_claims": len(isolated),
-                "attacked_only_claims": len(attacked_only),
-                "pending_polish_issues": pending_issues,
-            },
-            "nodes": nodes,
-            "edges": edges,
-            "isolated_claims": isolated,
-            "evidence_matches": evidence_cache,
-            "reinforcement_drafts": draft_cache,
-            "polish_review": data.get("polish"),
-            "issue_decisions": data.get("issue_decisions", {}),
-        }
-        st.download_button(
-            label="JSON 보고서 다운로드",
-            data=json.dumps(export_payload, ensure_ascii=False, indent=2),
-            file_name="argument_audit_report.json",
-            mime="application/json",
-        )
-        if nodes:
-            df_export = pd.DataFrame(nodes)
-            st.download_button(
-                label="노드 CSV 다운로드",
-                data=df_export.to_csv(index=False).encode("utf-8-sig"),
-                file_name="argument_nodes.csv",
-                mime="text/csv",
-            )
+            df_nodes["in_attack"] = df_nodes["id"].map(lambda x: edge_counts.get(x, {}).get("in_attack", 0
