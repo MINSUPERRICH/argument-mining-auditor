@@ -885,6 +885,7 @@ if "audit_data" in st.session_state:
                     return "AttackedOnly"
                 return "Connected"
 
-            df_nodes["status"] = df_nodes["id"].apply(_status)
             df_nodes["in_support"] = df_nodes["id"].map(lambda x: edge_counts.get(x, {}).get("in_support", 0))
-            df_nodes["in_attack"] = df_nodes["id"].map(lambda x: edge_counts.get(x, {}).get("in_attack", 0
+            df_nodes["in_attack"] = df_nodes["id"].map(lambda x: edge_counts.get(x, {}).get("in_attack", 0))
+            df_nodes["out_links"] = df_nodes["id"].map(lambda x: edge_counts.get(x, {}).get("out_links", 0))
+
