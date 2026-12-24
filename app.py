@@ -299,13 +299,11 @@ def draft_reinforcement_paragraph(
 
 
 # ------------------------------------------------------------------
-# 5. BriefCatch-Style Drafting & Argument Polish
+# 5. BriefCatch-Style Drafting & Argument Polish (Audit Queue Only)
 # ------------------------------------------------------------------
 POLISH_SCHEMA = types.Schema(
     type=types.Type.OBJECT,
     properties={
-        "style_score": types.Schema(type=types.Type.INTEGER),
-        "persuasion_score": types.Schema(type=types.Type.INTEGER),
         "issues": types.Schema(
             type=types.Type.ARRAY,
             items=types.Schema(
@@ -329,7 +327,7 @@ POLISH_SCHEMA = types.Schema(
             ),
         ),
     },
-    required=["style_score", "persuasion_score", "issues"],
+    required=["issues"],
 )
 
 
@@ -355,8 +353,7 @@ def run_draft_polish(
 
     prompt = f"""
 당신은 법률 에세이 및 반박 서면 검토관입니다(BriefCatch 스타일).
-다음 텍스트의 문체, 논증 구조, 재반박 대응, 단정 과잉 여부를 점검하고 교정 포인트를 JSON으로 반환하세요.
-- style_score, persuasion_score는 0~100 사이 정수입니다.
+점수를 매기지 말고, 다음 텍스트에서 논증·문체상 점검이 필요한 교정 포인트만 JSON으로 반환하세요.
 - original_span은 원문에 실제로 존재하는 정확한 문자열을 우선으로 지정하세요.
 - suggested_span은 과장을 줄이고 논증·재반박 설득력을 높인 대체 문구입니다.
 
@@ -373,34 +370,8 @@ def run_draft_polish(
     )
     raw = (res.text or "").strip()
     if not raw:
-        return {"style_score": 75, "persuasion_score": 75, "issues": []}
+        return {"issues": []}
     return json.loads(raw)
-
-
-def compute_composite_score(analysis: dict[str, Any], polish: dict[str, Any] | None) -> dict[str, int]:
-    node_map = analysis.get("node_map", {})
-    claims = [n for n in node_map.values() if n.get("type") == "Claim"]
-    claim_count = max(len(claims), 1)
-    isolated_ratio = len(analysis.get("isolated", [])) / claim_count
-    structure_score = max(0, min(100, int(round((1.0 - isolated_ratio) * 100))))
-
-    if not polish:
-        return {
-            "total": structure_score,
-            "structure": structure_score,
-            "style": 0,
-            "persuasion": 0,
-        }
-
-    style_score = max(0, min(100, int(polish.get("style_score", 75))))
-    persuasion_score = max(0, min(100, int(polish.get("persuasion_score", 75))))
-    total = int(round(structure_score * 0.4 + style_score * 0.3 + persuasion_score * 0.3))
-    return {
-        "total": total,
-        "structure": structure_score,
-        "style": style_score,
-        "persuasion": persuasion_score,
-    }
 
 
 def apply_issue_to_text(text: str, original_span: str, suggested_span: str) -> tuple[str, bool]:
@@ -472,14 +443,13 @@ def execute_audit(text: str, model_name: str, keep_baseline: bool = False) -> No
     elif prev:
         baseline = {
             "isolated_count": len(prev.get("isolated", [])),
+            "attacked_only_count": len(prev.get("attacked_only", [])),
             "support_count": sum(1 for e in prev.get("edges", []) if e.get("relation") == "Support"),
-            "total_score": prev.get("scores", {}).get("total"),
         }
     else:
         baseline = None
 
     prev_polish = prev.get("polish") if prev else None
-    scores = compute_composite_score(analysis, prev_polish)
 
     st.session_state["audit_data"] = {
         "essay_text": clean_text,
@@ -497,7 +467,6 @@ def execute_audit(text: str, model_name: str, keep_baseline: bool = False) -> No
         "polish": prev_polish,
         "issue_decisions": prev.get("issue_decisions", {}) if prev else {},
         "baseline": baseline,
-        "scores": scores,
     }
 
 
@@ -534,7 +503,7 @@ with st.sidebar:
 # 8. Main UI
 # ------------------------------------------------------------------
 st.title("논증 구조 진단기 (Argument Mining Auditor)")
-st.caption("고립된 주장 탐지, Pinecone 법률 근거 보강, 그리고 BriefCatch 스타일 문단별 교정(Accept/Ignore)을 한곳에서 수행합니다.")
+st.caption("점수 대신 고립된 주장 탐지, Pinecone 법률 근거 보강, BriefCatch 스타일 문단별 교정 큐(Accept/Ignore)를 제공합니다.")
 
 sample_essay = (
     "EU DSM 지침은 텍스트 및 데이터 마이닝(TDM) 예외를 명시하고 있다. "
@@ -543,7 +512,7 @@ sample_essay = (
     "결론적으로 모든 AI 모델의 학습 데이터셋은 전면 공개되어야 한다."
 )
 
-col_btn1, col_btn2 = st.columns([1, 5])
+col_btn1, _ = st.columns([1, 5])
 with col_btn1:
     if st.button("샘플 입력"):
         st.session_state["essay_input"] = sample_essay
@@ -577,23 +546,28 @@ if "audit_data" in st.session_state:
     evidence_cache = data.setdefault("evidence_cache", {})
     draft_cache = data.setdefault("draft_cache", {})
     baseline = data.get("baseline")
-    scores = data.get("scores", {"total": 0, "structure": 0, "style": 0, "persuasion": 0})
 
     support_count = sum(1 for e in edges if e.get("relation") == "Support")
+    polish_issues = (data.get("polish") or {}).get("issues", [])
+    decisions = data.get("issue_decisions", {})
+    pending_issues = sum(
+        1 for i in polish_issues if decisions.get(i.get("id", ""), "pending") == "pending"
+    )
+
     iso_delta = f"{len(isolated) - baseline['isolated_count']:+d}" if baseline else None
     sup_delta = f"{support_count - baseline['support_count']:+d}" if baseline else None
-    score_delta = (
-        f"{scores['total'] - baseline['total_score']:+d}"
-        if baseline and baseline.get("total_score") is not None
+    atk_delta = (
+        f"{len(attacked_only) - baseline['attacked_only_count']:+d}"
+        if baseline and "attacked_only_count" in baseline
         else None
     )
 
     m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("전체 Claim", sum(1 for n in nodes if n.get("type") == "Claim"))
-    m2.metric("Support 엣지", support_count, delta=sup_delta, delta_color="normal")
-    m3.metric("고립된 주장", len(isolated), delta=iso_delta, delta_color="inverse")
-    m4.metric("반박만 있는 주장", len(attacked_only))
-    m5.metric("종합 작성 점수", f"{scores['total']}/100", delta=score_delta)
+    m1.metric("Claim 수", sum(1 for n in nodes if n.get("type") == "Claim"))
+    m2.metric("Support 연결", support_count, delta=sup_delta, delta_color="normal")
+    m3.metric("고립 주장", len(isolated), delta=iso_delta, delta_color="inverse")
+    m4.metric("반박만 있는 주장", len(attacked_only), delta=atk_delta, delta_color="inverse")
+    m5.metric("대기 중 교정 포인트", pending_issues if polish_issues else "미실행")
 
     tab1, tab2, tab3, tab4, tab5 = st.tabs([
         "🚨 고립된 주장 & 법률 검색",
@@ -665,10 +639,13 @@ if "audit_data" in st.session_state:
         working_text = data.get("polished_text", data["essay_text"])
         paragraphs = split_paragraphs(working_text)
 
-        s1, s2, s3 = st.columns(3)
-        s1.metric("구조 점수 (40%)", f"{scores['structure']}/100")
-        s2.metric("문체 점수 (30%)", f"{scores['style']}/100")
-        s3.metric("설득력 점수 (30%)", f"{scores['persuasion']}/100")
+        accepted_count = sum(1 for v in decisions.values() if v == "accepted")
+        ignored_count = sum(1 for v in decisions.values() if v == "ignored")
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("발견된 포인트", len(polish_issues))
+        c2.metric("반영됨 (Accept)", accepted_count)
+        c3.metric("보류됨 (Ignore)", ignored_count)
 
         scope = st.radio("검토 범위", ["전체 문서", "특정 문단"], horizontal=True)
         selected_p_idx = 0
@@ -690,19 +667,28 @@ if "audit_data" in st.session_state:
                     )
                 data["polish"] = polish_res
                 data["issue_decisions"] = {}
-                data["scores"] = compute_composite_score(
-                    {"node_map": {n["id"]: n for n in nodes}, "isolated": isolated},
-                    polish_res,
-                )
                 st.rerun()
             except Exception as exc:
                 st.error(f"교정 분석 실패: {exc}")
 
-        polish_res = data.get("polish")
-        decisions: dict[str, str] = data.setdefault("issue_decisions", {})
+        sev_filter = st.multiselect(
+            "심각도 필터",
+            options=["High", "Medium", "Low"],
+            default=["High", "Medium", "Low"],
+        )
+        cat_filter = st.multiselect(
+            "유형 필터",
+            options=["Overclaim", "RebuttalGap", "Structure", "Clarity", "CitationCue"],
+            default=["Overclaim", "RebuttalGap", "Structure", "Clarity", "CitationCue"],
+        )
 
-        if polish_res and polish_res.get("issues"):
-            for issue in polish_res["issues"]:
+        if polish_issues:
+            filtered_issues = [
+                i for i in polish_issues
+                if i.get("severity", "Medium") in sev_filter
+                and i.get("category", "Clarity") in cat_filter
+            ]
+            for issue in filtered_issues:
                 iid = issue.get("id", "ISS")
                 state = decisions.get(iid, "pending")
                 badge = {"accepted": "✅ Accept", "ignored": "⏭️ Ignore"}.get(state, "⏳ 대기")
@@ -741,7 +727,7 @@ if "audit_data" in st.session_state:
         r1, r2, r3 = st.columns(3)
         if r1.button("🔄 다듬어진 초안으로 논증 재감사"):
             try:
-                with st.spinner("재감사 및 점수 갱신 중..."):
+                with st.spinner("재감사 중..."):
                     execute_audit(edited_draft, llm_model.strip(), keep_baseline=True)
                 st.rerun()
             except Exception as exc:
@@ -793,7 +779,13 @@ if "audit_data" in st.session_state:
         export_payload = {
             "essay_text": data["essay_text"],
             "polished_text": data.get("polished_text", data["essay_text"]),
-            "scores": scores,
+            "audit_counts": {
+                "claims": sum(1 for n in nodes if n.get("type") == "Claim"),
+                "support_edges": support_count,
+                "isolated_claims": len(isolated),
+                "attacked_only_claims": len(attacked_only),
+                "pending_polish_issues": pending_issues,
+            },
             "nodes": nodes,
             "edges": edges,
             "isolated_claims": isolated,
