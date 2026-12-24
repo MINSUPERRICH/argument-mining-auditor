@@ -20,6 +20,26 @@ st.set_page_config(
     layout="wide",
 )
 
+st.markdown(
+    """
+    <style>
+    /* disabled text_area 가독성 복구 (원문 구간 / 수정 제안 박스) */
+    div[data-testid="stTextArea"] textarea:disabled {
+        color: #111827 !important;
+        -webkit-text-fill-color: #111827 !important;
+        background-color: #f9fafb !important;
+        opacity: 1 !important;
+        border: 1px solid #9ca3af !important;
+    }
+
+    /* rerun 중 전체 화면이 과도하게 흐려지는 현상 완화 */
+    [data-testid="stAppViewContainer"][data-test-script-state="running"] {
+        opacity: 0.92 !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 # ------------------------------------------------------------------
 # 0. Password Gate (Streamlit Secrets / Env)
